@@ -63,7 +63,18 @@
               </w-item-section>
             </w-item>
           </w-list>
-          <div class="section-header">{{ t('search.filters') }}</div>
+          <div class="section-header flex">
+            <span>{{ t('search.filters') }}</span>
+            <w-space />
+            <w-btn
+              class="layout-search-resetbtn"
+              flat
+              dense
+              no-caps
+              size="sm"
+              :label="t('search.resetFilters', 'Reset filters')"
+              @click="resetFilters" />
+          </div>
           <div class="p-2">
             <w-input
               dense
@@ -293,19 +304,31 @@ useMeta(() => {
 
 // DATA
 
+/**
+ * The filter defaults `resetFilters` restores: identical to the initial values below, kept apart so
+ * resetting does not have to retype them and cannot silently drift from what a fresh visit starts with.
+ * The locale default is the reader's own, exactly as a fresh page load would compute it -- not an empty
+ * list -- so resetting on a multi-locale site returns to "my locale" rather than "every locale".
+ */
+function defaultFilterParams() {
+  return {
+    filterPath: '',
+    filterLocale: siteStore.defaultLocaleFilter ? [siteStore.defaultLocaleFilter] : [],
+    filterEditor: '',
+    filterPublishState: ''
+  }
+}
+
 const state = reactive({
   loading: 0,
   /** Whether the sort/filter panel is open. Only consulted below 900px, where it is a disclosure. */
   filtersOpen: false,
   params: {
-    filterPath: '',
+    ...defaultFilterParams(),
     /*
       The reader's own locale to start with, rather than every one -- see `defaultLocaleFilter`. Empty
       is still what "every locale" is, both here and on the wire, so nothing downstream changes.
     */
-    filterLocale: siteStore.defaultLocaleFilter ? [siteStore.defaultLocaleFilter] : [],
-    filterEditor: '',
-    filterPublishState: '',
     orderBy: 'relevancy',
     orderByDirection: 'desc'
   },
@@ -395,11 +418,17 @@ const defaultPageIcon = DEFAULT_PAGE_ICON
 watch(
   () => route.query,
   async (newQueryObj) => {
-    if (newQueryObj.q) {
-      siteStore.search = newQueryObj.q.trim()
-      syncTags()
-      performSearch()
-    }
+    /*
+      `newQueryObj.q` rather than a truthiness check on it: removing the last tag leaves `q` an empty
+      string, which is a real query (the reader's words are gone, same as a fresh reset) and not the
+      absence of one. A falsy check skipped the branch entirely, so `siteStore.search` and the selected
+      tags kept whatever they were before the reset and the results list never caught up -- the empty
+      state only shows once `siteStore.search` itself is cleared, below.
+    */
+    const q = typeof newQueryObj.q === 'string' ? newQueryObj.q.trim() : ''
+    siteStore.search = q
+    syncTags()
+    performSearch()
   },
   { immediate: true }
 )
@@ -451,7 +480,38 @@ function syncTags(newSelection) {
   }
 }
 
+/**
+ * Puts the path, locale, editor and publish-state filters back to a fresh visit's defaults and drops
+ * every selected tag, while leaving the search words and sort order exactly where the reader left them.
+ *
+ * Tags are cleared through `syncTags([])` rather than by touching `state.selectedTags` directly: tag
+ * selection is derived from `#tag` tokens embedded in `siteStore.search`, so the tokens have to be
+ * stripped from the query too, the same way unchecking one tag already does.
+ *
+ * `state.params` is replaced in place (`Object.assign`, not reassignment) so the existing `deep` watcher
+ * on `state.params` still sees the change and fires `performSearch` itself -- a new object would need
+ * its own watcher to be noticed at all.
+ */
+function resetFilters() {
+  Object.assign(state.params, defaultFilterParams())
+  syncTags([])
+}
+
+/**
+ * Bumped at the start of every `performSearch` call so each one carries a ticket that is only
+ * current for as long as no newer search has started.
+ *
+ * `resetFilters` can trigger more than one `performSearch` almost at once -- the immediate
+ * `route.query` watcher fires it directly from `syncTags([])`, and the debounced `state.params`
+ * watcher can fire it again a moment later -- while an older search (e.g. the `#HR` search the
+ * reader is resetting away from) may still be waiting on the network. Without a ticket, that
+ * older response lands last and overwrites the newly-empty state with stale results, as if the
+ * reset never happened.
+ */
+let searchRequestId = 0
+
 async function performSearch() {
+  const requestId = ++searchRequestId
   let q = siteStore.search ?? ''
 
   // -> Extract tags
@@ -494,10 +554,16 @@ async function performSearch() {
         limit: RESULTS_LIMIT
       }
     }).json()
+    // -> A newer search may have started (and even finished) while this one was still waiting on
+    //    the network -- most often the reader resetting away from the very query this response
+    //    answers. Only the most recently started request is allowed to write into `state`; an
+    //    older one that resolves after is discarded instead of clobbering what is on screen now.
+    if (requestId !== searchRequestId) return
     state.results = (resp?.results ?? []).map((r) => ({ ...r, tags: [...(r.tags ?? [])].sort() }))
     state.total = resp?.totalHits ?? 0
     siteStore.searchLastQuery = siteStore.search
   } catch (err) {
+    if (requestId !== searchRequestId) return
     state.results = []
     state.total = 0
     notify({
@@ -506,8 +572,14 @@ async function performSearch() {
       caption: apiErrorMessage(err)
     })
   } finally {
+    // -> Always balances the increment above, even for a stale request, so `state.loading` (and
+    //    the tag select's spinner it drives) cannot get stuck above zero.
     state.loading--
-    siteStore.searchIsLoading = false
+    // -> Only the latest request gets to say the site is done loading -- an older one finishing
+    //    after a newer search started must not report completion for a search still in flight.
+    if (requestId === searchRequestId) {
+      siteStore.searchIsLoading = false
+    }
   }
 }
 
@@ -682,6 +754,13 @@ $card-gutter-max: 1199.98px;
       background-color: $dark-3;
       border-bottom: 1px solid $dark-2;
     }
+  }
+
+  /* -> The reset control sits inline with the "Filters" section header, so it needs no padding of its
+        own and should read small next to the label beside it */
+  &-resetbtn {
+    min-height: 0;
+    padding: 2px 8px;
   }
 
   .text-highlight {
