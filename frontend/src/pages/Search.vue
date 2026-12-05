@@ -497,7 +497,21 @@ function resetFilters() {
   syncTags([])
 }
 
+/**
+ * Bumped at the start of every `performSearch` call so each one carries a ticket that is only
+ * current for as long as no newer search has started.
+ *
+ * `resetFilters` can trigger more than one `performSearch` almost at once -- the immediate
+ * `route.query` watcher fires it directly from `syncTags([])`, and the debounced `state.params`
+ * watcher can fire it again a moment later -- while an older search (e.g. the `#HR` search the
+ * reader is resetting away from) may still be waiting on the network. Without a ticket, that
+ * older response lands last and overwrites the newly-empty state with stale results, as if the
+ * reset never happened.
+ */
+let searchRequestId = 0
+
 async function performSearch() {
+  const requestId = ++searchRequestId
   let q = siteStore.search ?? ''
 
   // -> Extract tags
@@ -540,10 +554,16 @@ async function performSearch() {
         limit: RESULTS_LIMIT
       }
     }).json()
+    // -> A newer search may have started (and even finished) while this one was still waiting on
+    //    the network -- most often the reader resetting away from the very query this response
+    //    answers. Only the most recently started request is allowed to write into `state`; an
+    //    older one that resolves after is discarded instead of clobbering what is on screen now.
+    if (requestId !== searchRequestId) return
     state.results = (resp?.results ?? []).map((r) => ({ ...r, tags: [...(r.tags ?? [])].sort() }))
     state.total = resp?.totalHits ?? 0
     siteStore.searchLastQuery = siteStore.search
   } catch (err) {
+    if (requestId !== searchRequestId) return
     state.results = []
     state.total = 0
     notify({
@@ -552,8 +572,14 @@ async function performSearch() {
       caption: apiErrorMessage(err)
     })
   } finally {
+    // -> Always balances the increment above, even for a stale request, so `state.loading` (and
+    //    the tag select's spinner it drives) cannot get stuck above zero.
     state.loading--
-    siteStore.searchIsLoading = false
+    // -> Only the latest request gets to say the site is done loading -- an older one finishing
+    //    after a newer search started must not report completion for a search still in flight.
+    if (requestId === searchRequestId) {
+      siteStore.searchIsLoading = false
+    }
   }
 }
 
